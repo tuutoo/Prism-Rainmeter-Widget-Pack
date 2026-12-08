@@ -1106,7 +1106,8 @@ function parseGeminiUsage(inner) {
     const out = {};
     for (const e of entries) {
         if (!Array.isArray(e)) continue;
-        const fraction = typeof e[1] === 'number' ? e[1] : 0;
+        if (typeof e[1] !== 'number' || !Number.isFinite(e[1]) || e[1] < 0) continue;
+        const fraction = e[1];
         const resetSec = e[3]?.[0]?.[0];
         const slot = {
             pct: wholePercent(fraction * 100),
@@ -1115,7 +1116,7 @@ function parseGeminiUsage(inner) {
         if (e[2] === 1) out.session = slot;
         else if (e[2] === 2) out.weekly = slot;
     }
-    return out;
+    return out.session || out.weekly ? out : null;
 }
 
 async function callGeminiUsageRpc(tokens) {
@@ -1146,14 +1147,14 @@ async function callGeminiUsageRpc(tokens) {
     return { status: 200, usage: null };
 }
 
-// Returns { usage, transient }. transient means a rate limit or outage (not
-// a token problem), so the caller may reuse the last good usage. Throws on a
-// network error or timeout.
+// Returns { usage, transient }. A rate limit, outage or empty HTTP 200
+// response can reuse a bounded snapshot. Authentication failures cannot.
+// Throws on a network error or timeout.
 async function fetchGeminiUsage() {
     const tokens = await getGeminiTokens(false);
     if (!tokens) return { usage: null, transient: false };
     let res = await callGeminiUsageRpc(tokens);
-    if (res.usage) {
+    if (res.usage && (res.usage.session || res.usage.weekly)) {
         await clearGeminiFailure();
         return { usage: res.usage, transient: false };
     }
@@ -1167,9 +1168,9 @@ async function fetchGeminiUsage() {
     if (!tokens.fetchedNow) {
         log('debug', 'gemini', `Usage RPC returned no data (HTTP ${res.status}); refreshing tokens`);
         const fresh = await getGeminiTokens(true);
-        if (!fresh) return { usage: null, transient: false };  // backing off, or extraction failed (recorded)
+        if (!fresh) return { usage: null, transient: res.status === 200 };  // backoff or token extraction failed
         res = await callGeminiUsageRpc(fresh);
-        if (res.usage) {
+        if (res.usage && (res.usage.session || res.usage.weekly)) {
             await clearGeminiFailure();
             return { usage: res.usage, transient: false };
         }
@@ -1177,7 +1178,7 @@ async function fetchGeminiUsage() {
     }
     // Fresh tokens and still nothing: most likely the RPC id changed
     await recordGeminiFailure(`Usage RPC returned no data with fresh tokens (HTTP ${res.status})`);
-    return { usage: null, transient: false };
+    return { usage: null, transient: res.status === 200 };
 }
 
 function buildGeminiResult(planName, usage) {
@@ -1206,11 +1207,17 @@ async function fetchGemini() {
         if (!cookie) {
             log('warn', 'gemini', 'Not signed in to Google (no SID cookie)');
             await clearConsumerSnapshot('gemini');
+            await chrome.storage.local.remove(['geminiPlanName', 'geminiPlanDetectedAt', 'geminiPlanDetectedExplicitly']);
             return { Connected: 0, error: 'Not signed in to Google' };
         }
 
-        const cached = await chrome.storage.local.get('geminiPlanName');
-        const planName = cached.geminiPlanName || 'Unknown';
+        const cached = await chrome.storage.local.get(['geminiPlanName', 'geminiPlanOverride', 'geminiPlanDetectedExplicitly']);
+        const allowedPlans = ['Free', 'Plus', 'Pro', 'Advanced', 'Ultra'];
+        // Older versions inferred Free from a missing badge. Do not trust that value.
+        const detectedPlan = cached.geminiPlanName === 'Free' && !cached.geminiPlanDetectedExplicitly
+            ? 'Unknown' : cached.geminiPlanName;
+        const planName = allowedPlans.includes(cached.geminiPlanOverride) ? cached.geminiPlanOverride
+            : (allowedPlans.includes(detectedPlan) ? detectedPlan : 'Unknown');
 
         // Pull live usage (5-hour + weekly) from gemini.google.com/usage
         let usage = null;
@@ -1231,9 +1238,9 @@ async function fetchGemini() {
             return result;
         }
 
-        // Network blip, rate limit or outage: keep the last good bars for a
-        // while. "200 but no data" is not reused, since it is the sign that
-        // the RPC id changed (see the NOTE above).
+        // Network blip, rate limit, outage or empty HTTP 200: keep the last
+        // good bars briefly, without extending their original timestamp.
+        // Authentication errors are not treated as cacheable failures.
         if (transient) {
             const snap = await loadConsumerSnapshot('gemini');
             if (snap) {

@@ -313,3 +313,11 @@ If you're working on the extension, the popup's **Logs** tab is your friend - se
 ## License
 
 [GPL v3](https://www.gnu.org/licenses/gpl-3.0) - free to use, modify, and redistribute under the same license. See `LICENSE` for the full text.
+
+### Gemini plan and temporary quota failures
+
+The Gemini plan is detected from an explicit subscription badge, not inferred from a missing badge. If automatic detection cannot identify your plan, open the extension **Settings → Gemini plan** and select your subscription manually (or **Auto** to restore detection). The setting is local to the browser profile and does not change your Google subscription.
+
+If Gemini returns an empty usage response, or has a transient network error, Prism retains the last successful quota reading for up to 15 minutes, provided neither quota window has reset. Cached readings are marked in the extension and dimmed with their original update age in the Gemini desktop widget. Without a valid snapshot, quota bars are hidden rather than showing invented values.
+
+Run the focused regression tests with node --test tests/gemini.test.js.

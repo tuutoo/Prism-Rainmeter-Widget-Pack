@@ -109,33 +109,32 @@
         return bottom > 0 ? Math.min(bottom, TOP_BAR_PX) : TOP_BAR_PX;
     }
 
-    // Returns the plan named by the top-bar badge, 'Free' when the top bar is
-    // on the page without one, or null when it is not (another route, or not
-    // rendered yet) so a cached paid plan is not overwritten with 'Free'.
+    // Only explicit subscription labels are evidence of a plan. A missing
+    // badge can mean a redesigned, loading or non-chat page, not a free plan.
+    function parsePlanLabel(value) {
+        const label = String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+        const match = /^(?:(?:GOOGLE AI|GEMINI) )?(ULTRA|PRO|PLUS|ADVANCED|FREE)(?: PLAN| SUBSCRIPTION)?$/.exec(label);
+        return match ? match[1][0] + match[1].slice(1).toLowerCase() : null;
+    }
     function detectPlan() {
         if (!document.body) return null;
-        let headerSeen = false;
         const limit = topBarLimit();
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, {
             acceptNode: el => (el.matches(SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT)
         });
         for (let el = walker.nextNode(); el; el = walker.nextNode()) {
-            if (el.children.length > 0) continue;
             // Position before text, so nothing below the top bar is read
             if (!inTopBar(el, limit)) continue;
-            const t = el.textContent?.trim();
-            if (!t || t.length > 10) continue;
-            const upper = t.toUpperCase();
-            if (upper === 'ULTRA') return 'Ultra';
-            if (upper === 'PRO') return 'Pro';
-            if (upper === 'PLUS') return 'Plus';
-            if (upper === 'ADVANCED') return 'Advanced';
-            if (upper === 'GEMINI') headerSeen = true; // the logo text
+            // Keep short badge text and explicit accessibility labels; do not
+            // inspect conversation content or the model picker.
+            const labels = [el.getAttribute('aria-label'), el.getAttribute('title')];
+            if (el.children.length === 0) labels.push(el.textContent);
+            for (const value of labels) {
+                const plan = parsePlanLabel(value);
+                if (plan) return plan;
+            }
         }
-        if (!headerSeen) {
-            headerSeen = [...document.querySelectorAll(HEADER_HINTS)].some(el => !el.closest(SKIP) && inTopBar(el));
-        }
-        return headerSeen ? 'Free' : null;
+        return null;
     }
 
     let lastReportedPlan = null;
@@ -164,7 +163,7 @@
 
         const plan = detectPlan();
         if (plan === null) {
-            log('debug', 'content', 'Gemini top bar not found; keeping the cached plan');
+            log('debug', 'content', 'No explicit Gemini subscription badge; keeping the cached plan');
             return;
         }
         const changed = plan !== lastReportedPlan;
@@ -173,7 +172,8 @@
         try {
             await chrome.storage.local.set({
                 geminiPlanName: plan,
-                geminiPlanDetectedAt: Date.now()
+                geminiPlanDetectedAt: Date.now(),
+                geminiPlanDetectedExplicitly: true
             });
         } catch (e) {
             stop();

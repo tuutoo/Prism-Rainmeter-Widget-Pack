@@ -576,6 +576,17 @@ async function renderLogs() {
 
 // ---- Log level ----
 
+async function loadGeminiPlanOverride() {
+    const { geminiPlanOverride = '' } = await chrome.storage.local.get('geminiPlanOverride');
+    document.getElementById('gemini-plan-override').value = geminiPlanOverride;
+}
+
+document.getElementById('gemini-plan-override').addEventListener('change', async (e) => {
+    await chrome.storage.local.set({ geminiPlanOverride: e.target.value });
+    try { await chrome.runtime.sendMessage({ action: 'refresh' }); } catch {}
+    await renderStatus();
+});
+
 async function loadLogLevel() {
     const { logLevel = 'info' } = await chrome.storage.sync.get('logLevel');
     document.getElementById('log-level').value = logLevel;
@@ -704,6 +715,7 @@ refreshBtn.addEventListener('click', async () => {
 // ---- Lifecycle ----
 
 (async function init() {
+    await loadGeminiPlanOverride();
     await loadLogLevel();
     await applyServiceVisibility();
     await self.prismLog('debug', 'popup', 'Popup opened');

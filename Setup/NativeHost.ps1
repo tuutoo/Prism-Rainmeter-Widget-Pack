@@ -350,6 +350,16 @@ try {
         $updated = Get-PayloadTime $msg.timestamp
         $timestamp = $updated.ToLocalTime().ToString('HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
         $epoch = $updated.ToUnixTimeSeconds()
+        # Keep the original quota timestamp when a cached result is delivered.
+        $geminiUsageEpoch = $epoch
+        $geminiUsageStale = 0
+        if ((Format-Bool $gemini.Stale) -eq '1' -and (Format-Bool $gemini.HasUsageData) -eq '1') {
+            $age = ConvertTo-Number $gemini.AgeSeconds
+            if ($null -ne $age -and $age -ge 0 -and $age -le 900) {
+                $geminiUsageEpoch = $epoch - [long][Math]::Round($age)
+                $geminiUsageStale = 1
+            }
+        }
 
         # Deprecated single bar for Gemini skins older than 1.2 (a copied
         # Skins\Prism keeps them): the window closer to its limit, the same
@@ -422,6 +432,8 @@ ChatGPTMessageLabel=Usage
 ; --- Gemini ---
 GeminiConsumerConnected=$(Format-Bool $gemini.Connected)
 GeminiHasUsageData=$(Format-Bool $gemini.HasUsageData)
+GeminiUsageStale=$geminiUsageStale
+GeminiUsageUpdatedEpoch=$geminiUsageEpoch
 GeminiPlanName=$(Format-Value $gemini.PlanName)
 GeminiSessionPercent=$(Format-Percent $gemini.SessionPercent)
 GeminiSessionReset=$(Format-Value $gemini.SessionReset)
