@@ -355,8 +355,8 @@ function renderUsageBars(prefix, d, payloadMs) {
     if (!show) return false;
     // Stale: reused from the last good read after a transient failure
     const cached = d.Stale === 1
-        ? `<br>Cached ${timeAgo(payloadMs - Number(d.AgeSeconds) * 1000)}`.trimEnd()
-        : '';
+        ? '<br>Cached ' + timeAgo((Number(d.UsageUpdatedEpoch) * 1000) || (payloadMs - Number(d.AgeSeconds) * 1000)) + (d.UsageError ? ' · ' + escapeHtml(d.UsageError) : '')
+        : (d.UsageUpdatedEpoch ? '<br>Quota updated ' + timeAgo(Number(d.UsageUpdatedEpoch) * 1000) : '');
     setDetailHtml(detail, `Session <strong>${d.SessionPercent}%</strong> used · ${d.SessionReset || ''}<br>Weekly <strong>${d.WeeklyPercent}%</strong> used · ${d.WeeklyReset || ''}${cached}`);
     barSession.querySelector('.service-bar-fill').style.width = (d.SessionPercent || 0) + '%';
     barWeekly.querySelector('.service-bar-fill').style.width = (d.WeeklyPercent || 0) + '%';
@@ -434,7 +434,7 @@ async function renderStatus() {
             } else if (m.PlanName === 'Unknown') {
                 setDetailHtml(mDetail, `Visit <a href="https://gemini.google.com/" target="_blank" rel="noopener">gemini.google.com</a> to detect plan`);
             } else {
-                setDetailText(mDetail, 'Active - no usage data available');
+                setDetailText(mDetail, (m.UsageError || 'Usage unavailable') + (m.UsageUpdatedEpoch ? ' · Last success ' + timeAgo(Number(m.UsageUpdatedEpoch) * 1000) : ''));
             }
         }
     }
@@ -576,6 +576,17 @@ async function renderLogs() {
 
 // ---- Log level ----
 
+async function loadGeminiPlanOverride() {
+    const { geminiPlanOverride = '' } = await chrome.storage.local.get('geminiPlanOverride');
+    document.getElementById('gemini-plan-override').value = geminiPlanOverride;
+}
+
+document.getElementById('gemini-plan-override').addEventListener('change', async (e) => {
+    await chrome.storage.local.set({ geminiPlanOverride: e.target.value });
+    try { await chrome.runtime.sendMessage({ action: 'refresh' }); } catch {}
+    await renderStatus();
+});
+
 async function loadLogLevel() {
     const { logLevel = 'info' } = await chrome.storage.sync.get('logLevel');
     document.getElementById('log-level').value = logLevel;
@@ -704,6 +715,7 @@ refreshBtn.addEventListener('click', async () => {
 // ---- Lifecycle ----
 
 (async function init() {
+    await loadGeminiPlanOverride();
     await loadLogLevel();
     await applyServiceVisibility();
     await self.prismLog('debug', 'popup', 'Popup opened');

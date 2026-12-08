@@ -30,7 +30,7 @@
   "content_scripts": [
     {
       "matches": ["https://gemini.google.com/*"],
-      "js": ["gemini-content.js"],
+      "js": ["gemini-usage.js", "gemini-content.js"],
       "run_at": "document_idle"
     },
     {

@@ -350,6 +350,28 @@ try {
         $updated = Get-PayloadTime $msg.timestamp
         $timestamp = $updated.ToLocalTime().ToString('HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
         $epoch = $updated.ToUnixTimeSeconds()
+        # Keep the real quota collection time, not the bridge heartbeat.
+        $geminiUsageEpoch = 0
+        $geminiUsageStale = 0
+        $usageEpoch = ConvertTo-Number $gemini.UsageUpdatedEpoch
+        if ($null -ne $usageEpoch -and $usageEpoch -gt 0 -and $usageEpoch -le $epoch) {
+            $geminiUsageEpoch = [long]$usageEpoch
+        } elseif ((Format-Bool $gemini.HasUsageData) -eq '1') {
+            # Compatibility with an older browser extension.
+            $geminiUsageEpoch = $epoch
+            $age = ConvertTo-Number $gemini.AgeSeconds
+            if ($null -ne $age -and $age -ge 0 -and $age -le 3600) {
+                $geminiUsageEpoch = $epoch - [long][Math]::Round($age)
+            }
+        }
+        if ((Format-Bool $gemini.Stale) -eq '1' -and (Format-Bool $gemini.HasUsageData) -eq '1') {
+            $geminiUsageStale = 1
+        }
+        # Whitelist short diagnostic labels before writing Rainmeter variables.
+        $geminiUsageError = Format-Value $gemini.UsageError
+        if ($geminiUsageError -notmatch '^(Network request failed|Request timeout|Empty quota response|Session data unavailable|Session HTTP [0-9]{3}|HTTP [0-9]{3}|Usage unavailable)$') {
+            $geminiUsageError = 'Usage unavailable'
+        }
 
         # Deprecated single bar for Gemini skins older than 1.2 (a copied
         # Skins\Prism keeps them): the window closer to its limit, the same
@@ -422,6 +444,9 @@ ChatGPTMessageLabel=Usage
 ; --- Gemini ---
 GeminiConsumerConnected=$(Format-Bool $gemini.Connected)
 GeminiHasUsageData=$(Format-Bool $gemini.HasUsageData)
+GeminiUsageStale=$geminiUsageStale
+GeminiUsageUpdatedEpoch=$geminiUsageEpoch
+GeminiUsageError=$geminiUsageError
 GeminiPlanName=$(Format-Value $gemini.PlanName)
 GeminiSessionPercent=$(Format-Percent $gemini.SessionPercent)
 GeminiSessionReset=$(Format-Value $gemini.SessionReset)

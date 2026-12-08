@@ -515,6 +515,17 @@
   <div class="setting-section">
     <div class="setting-title">Preferences</div>
     <div class="setting-row">
+      <label class="setting-label" for="gemini-plan-override">Gemini plan</label>
+      <select class="setting-select" id="gemini-plan-override" title="Use Auto unless the subscription badge is not detected">
+        <option value="">Auto</option>
+        <option value="Free">Free</option>
+        <option value="Plus">Plus</option>
+        <option value="Pro">Pro</option>
+        <option value="Advanced">Advanced</option>
+        <option value="Ultra">Ultra</option>
+      </select>
+    </div>
+    <div class="setting-row">
       <span class="setting-label">Gemini API project</span>
       <select class="setting-select" id="gemini-project">
         <option value="__all__">All Projects</option>

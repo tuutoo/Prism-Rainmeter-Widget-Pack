@@ -31,6 +31,9 @@ ChatGPTMessageLabel=Usage
 
 GeminiConsumerConnected=0
 GeminiHasUsageData=0
+GeminiUsageStale=0
+GeminiUsageUpdatedEpoch=0
+GeminiUsageError=Usage unavailable
 GeminiPlanName=
 GeminiSessionPercent=0
 GeminiSessionReset=
