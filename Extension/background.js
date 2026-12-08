@@ -5,7 +5,7 @@
 //  native messaging host which writes to ConsumerData.inc.
 // ==========================================================================
 
-importScripts('logger.js');  // defines self.prismLog
+importScripts('logger.js', 'gemini-usage.js');  // defines self.prismLog
 
 const NATIVE_HOST = "com.prism.usage";
 const FETCH_INTERVAL_MINUTES = 1;
@@ -125,6 +125,8 @@ function flagCostSnapshot(result, cachedAt, now = new Date()) {
 
 const CONSUMER_SNAPSHOT_KEYS = { claude: 'claudeLastGood', chatgpt: 'chatgptLastGood', gemini: 'geminiLastGood' };
 const CONSUMER_SNAPSHOT_MAX_AGE_MS = 15 * 60 * 1000;
+const GEMINI_SNAPSHOT_MAX_AGE_MS = 60 * 60 * 1000;
+const GEMINI_HEALTHY_INTERVAL_MS = 3 * 60 * 1000;
 
 function usageSlot(w) {
     return w ? { pct: w.pct, resetIso: w.resetIso || null } : null;
@@ -153,7 +155,8 @@ async function loadConsumerSnapshot(svc) {
         if (!snap || !snap.cachedAt || !(snap.session || snap.weekly)) return null;
         const now = Date.now();
         const age = now - snap.cachedAt;
-        if (age < 0 || age > CONSUMER_SNAPSHOT_MAX_AGE_MS) return null;
+        const maxAge = svc === 'gemini' ? GEMINI_SNAPSHOT_MAX_AGE_MS : CONSUMER_SNAPSHOT_MAX_AGE_MS;
+        if (age < 0 || age >= maxAge) return null;
         for (const w of [snap.session, snap.weekly]) {
             if (w && w.resetIso && Date.parse(w.resetIso) <= now) return null;
         }
@@ -163,7 +166,7 @@ async function loadConsumerSnapshot(svc) {
     }
 }
 
-// Flags a result rebuilt from a snapshot. Hosts ignore the extra fields.
+// Flags a result rebuilt from a snapshot. Hosts may use the extra fields.
 function markStale(result, snap) {
     result.Stale = 1;
     result.AgeSeconds = Math.round((Date.now() - snap.cachedAt) / 1000);
@@ -1023,9 +1026,9 @@ async function discoverPlatformOrgId() {
 // NOTE: jSf9Qc is Google's internal RPC id and can change when the Gemini web
 // app is rebuilt. If usage stops resolving (HasUsageData flips to 0 while the
 // plan still shows), re-capture it from the gemini.google.com/usage network
-// tab (POST to .../batchexecute?rpcids=...) and update the constant below.
+// tab (POST to .../batchexecute?rpcids=...) and update gemini-usage.js.
 
-const GEMINI_USAGE_RPC = 'jSf9Qc';
+const GEMINI_USAGE_RPC = PrismGeminiUsage.rpcId;
 const GEMINI_TOKENS_KEY = 'geminiTokens';
 const GEMINI_TOKENS_MAX_AGE_MS = 6 * 60 * 60 * 1000; // backstop; refresh-on-failure is the real mechanism
 const GEMINI_TOKEN_FAIL_KEY = 'geminiTokenFail';     // { rpc, failAt, count }, persisted across SW restarts
@@ -1074,13 +1077,19 @@ async function getGeminiTokens(forceRefresh) {
         // Keep trying the last tokens we have, even past their max age, so recovery is immediate
         return !forceRefresh && cached && cached.at ? cached : null;
     }
-    const r = await fetchT('https://gemini.google.com/app', { credentials: 'include' });
+    let r;
+    try { r = await fetchT('https://gemini.google.com/app', { credentials: 'include' }, 10000); }
+    catch (e) { throw geminiStageError(e, 'session HTML'); }
     if (!r.ok) {
         log('warn', 'gemini', `app HTML fetch HTTP ${r.status} (login required?)`);
         await recordGeminiFailure(`app HTML fetch returned HTTP ${r.status}`);
-        return null;
+        const err = new Error('Gemini session HTTP ' + r.status);
+        err.geminiStatus = r.status;
+        throw err;
     }
-    const html = await r.text();
+    let html;
+    try { html = await r.text(); }
+    catch (e) { throw geminiStageError(e, 'session HTML body'); }
     const grab = (re) => { const m = html.match(re); return m ? m[1] : null; };
     const at = grab(/"SNlM0e":"([^"]+)"/);
     if (!at) {
@@ -1100,51 +1109,38 @@ async function getGeminiTokens(forceRefresh) {
 }
 
 function parseGeminiUsage(inner) {
-    // inner = [n, [ [id, fraction(0-1), typeCode, [[resetEpochSec, nanos]]], ... ], bool]
-    // typeCode 1 = current/5-hour limit, 2 = weekly limit.
-    const entries = Array.isArray(inner) && Array.isArray(inner[1]) ? inner[1] : [];
-    const out = {};
-    for (const e of entries) {
-        if (!Array.isArray(e)) continue;
-        if (typeof e[1] !== 'number' || !Number.isFinite(e[1]) || e[1] < 0) continue;
-        const fraction = e[1];
-        const resetSec = e[3]?.[0]?.[0];
-        const slot = {
-            pct: wholePercent(fraction * 100),
-            resetIso: typeof resetSec === 'number' ? new Date(resetSec * 1000).toISOString() : null
-        };
-        if (e[2] === 1) out.session = slot;
-        else if (e[2] === 2) out.weekly = slot;
-    }
-    return out.session || out.weekly ? out : null;
+    return PrismGeminiUsage.parseUsage(inner);
 }
 
 async function callGeminiUsageRpc(tokens) {
-    const reqid = Math.floor(Math.random() * 1e6);
-    const url = `https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=${GEMINI_USAGE_RPC}&source-path=%2Fusage&bl=${encodeURIComponent(tokens.bl)}&f.sid=${encodeURIComponent(tokens.sid)}&hl=en&_reqid=${reqid}&rt=c`;
-    const freq = JSON.stringify([[[GEMINI_USAGE_RPC, "[]", null, "generic"]]]);
-    const body = `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(tokens.at)}&`;
-    const r = await fetchT(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body,
-        credentials: 'include'
-    });
-    if (!r.ok) return { status: r.status, usage: null };
-    const text = await r.text();
-    // Response is the chunked batchexecute envelope: )]}'\n\n<len>\n[["wrb.fr","jSf9Qc","<json string>",...]]
-    for (const line of text.split('\n')) {
-        const s = line.trim();
-        if (!s.startsWith('[')) continue;
-        try {
-            for (const row of JSON.parse(s)) {
-                if (Array.isArray(row) && row[0] === 'wrb.fr' && row[1] === GEMINI_USAGE_RPC && row[2]) {
-                    return { status: 200, usage: parseGeminiUsage(JSON.parse(row[2])) };
-                }
-            }
-        } catch (e) { /* not the data line - keep scanning */ }
-    }
-    return { status: 200, usage: null };
+    try { return await PrismGeminiUsage.request((url, opts) => fetchT(url, opts, 10000), tokens); }
+    catch (e) { throw geminiStageError(e, 'usage RPC'); }
+}
+
+function geminiStageError(e, stage) {
+    // Keep only a fixed stage and error class in diagnostics, never a URL
+    // or response body (which could contain session parameters).
+    const error = new Error('Gemini request failed');
+    error.name = e?.name || 'Error';
+    error.geminiStage = stage;
+    return error;
+}
+
+function completeGeminiUsage(usage) {
+    return PrismGeminiUsage.complete(usage);
+}
+
+function geminiFailure(status) {
+    if (status === 200) return { usage: null, transient: true, recoverPage: true, reason: 'Empty quota response' };
+    if (status === 401 || status === 403) return { usage: null, transient: false, reason: 'Session HTTP ' + status };
+    if (isTransientStatus(status)) return { usage: null, transient: true, reason: 'HTTP ' + status };
+    return { usage: null, transient: false, reason: 'HTTP ' + status };
+}
+
+function geminiNetworkFailure(e) {
+    if (Number.isInteger(e?.geminiStatus)) return geminiFailure(e.geminiStatus);
+    const timeout = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+    return { usage: null, transient: true, recoverPage: true, reason: timeout ? 'Request timeout' : 'Network request failed' };
 }
 
 // Returns { usage, transient }. A rate limit, outage or empty HTTP 200
@@ -1152,33 +1148,114 @@ async function callGeminiUsageRpc(tokens) {
 // Throws on a network error or timeout.
 async function fetchGeminiUsage() {
     const tokens = await getGeminiTokens(false);
-    if (!tokens) return { usage: null, transient: false };
+    if (!tokens) return { usage: null, transient: true, recoverPage: true, reason: 'Session data unavailable' };
     let res = await callGeminiUsageRpc(tokens);
-    if (res.usage && (res.usage.session || res.usage.weekly)) {
+    if (completeGeminiUsage(res.usage)) {
         await clearGeminiFailure();
         return { usage: res.usage, transient: false };
     }
-    // A 429/5xx is not a token problem: don't pull the app HTML for it
-    if (isTransientStatus(res.status)) {
-        log('debug', 'gemini', `Usage RPC returned HTTP ${res.status}`);
-        return { usage: null, transient: true };
-    }
-    // Stale token (session rotated) gives a 4xx or an empty payload. Refresh
-    // once and retry, unless these tokens were only just fetched in this call.
+    if (isTransientStatus(res.status)) return geminiFailure(res.status);
     if (!tokens.fetchedNow) {
-        log('debug', 'gemini', `Usage RPC returned no data (HTTP ${res.status}); refreshing tokens`);
-        const fresh = await getGeminiTokens(true);
-        if (!fresh) return { usage: null, transient: res.status === 200 };  // backoff or token extraction failed
+        log('debug', 'gemini', 'Usage RPC incomplete (HTTP ' + res.status + '); refreshing session');
+        let fresh;
+        try { fresh = await getGeminiTokens(true); }
+        catch (e) {
+            if (res.status === 401 || res.status === 403) return geminiFailure(res.status);
+            throw e;
+        }
+        if (!fresh) return geminiFailure(res.status);
         res = await callGeminiUsageRpc(fresh);
-        if (res.usage && (res.usage.session || res.usage.weekly)) {
+        if (completeGeminiUsage(res.usage)) {
             await clearGeminiFailure();
             return { usage: res.usage, transient: false };
         }
-        if (isTransientStatus(res.status)) return { usage: null, transient: true };
+        if (isTransientStatus(res.status)) return geminiFailure(res.status);
     }
-    // Fresh tokens and still nothing: most likely the RPC id changed
-    await recordGeminiFailure(`Usage RPC returned no data with fresh tokens (HTTP ${res.status})`);
-    return { usage: null, transient: res.status === 200 };
+    await recordGeminiFailure('Usage RPC returned no complete data (HTTP ' + res.status + ')');
+    return geminiFailure(res.status);
+}
+
+// At most one transport retry. Do not immediately retry explicit HTTP limits
+// or authentication failures; their response is handled by the regular poll.
+const GEMINI_PAGE_RECOVERY_INTERVAL_MS = 15 * 60 * 1000;
+const GEMINI_PAGE_RECOVERY_KEY = 'geminiPageRecoveryAt';
+const geminiDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function readGeminiPage(tabId) {
+    let timer;
+    try {
+        return await Promise.race([
+            chrome.tabs.sendMessage(tabId, { type: 'prism_gemini_usage_recovery' }),
+            new Promise(resolve => { timer = setTimeout(() => resolve({ status: 0, usage: null }), 22000); })
+        ]);
+    } catch { return null; }
+    finally { clearTimeout(timer); }
+}
+
+async function tryGeminiPageRecovery() {
+    if (!await isServiceEnabled('gemini')) return null;
+    const now = Date.now();
+    const previous = (await chrome.storage.local.get(GEMINI_PAGE_RECOVERY_KEY))[GEMINI_PAGE_RECOVERY_KEY];
+    if (previous > 0 && previous <= now && now - previous < GEMINI_PAGE_RECOVERY_INTERVAL_MS) return null;
+    await chrome.storage.local.set({ [GEMINI_PAGE_RECOVERY_KEY]: now });
+    let ownedTab = null;
+    try {
+        const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+        const existing = tabs.find(tab => PrismGeminiUsage.isDefaultUsageUrl(tab.url));
+        if (existing && await isServiceEnabled('gemini')) {
+            const reply = await readGeminiPage(existing.id);
+            if (reply) return reply;
+        }
+        if (!await isServiceEnabled('gemini')) return null;
+        // Only create a temporary background Usage tab if an existing one
+        // cannot answer. Never reload or close a user's existing tabs.
+        ownedTab = await chrome.tabs.create({ url: 'https://gemini.google.com/usage', active: false });
+        for (let i = 0; i < 16; i++) {
+            if (!await isServiceEnabled('gemini')) return null;
+            const tab = await chrome.tabs.get(ownedTab.id);
+            if (tab.status === 'complete' && PrismGeminiUsage.isDefaultUsageUrl(tab.url)) {
+                const reply = await readGeminiPage(tab.id);
+                if (reply) return reply;
+            }
+            await geminiDelay(750);
+        }
+    } catch {
+        log('warn', 'gemini', 'Usage page recovery unavailable');
+    } finally {
+        if (ownedTab) {
+            try {
+                const tab = await chrome.tabs.get(ownedTab.id);
+                if (!tab.active) await chrome.tabs.remove(tab.id);
+            } catch {}
+        }
+    }
+    return null;
+}
+
+async function fetchGeminiWithRecovery() {
+    let res;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const started = Date.now();
+        try { res = await fetchGeminiUsage(); break; }
+        catch (e) {
+            res = geminiNetworkFailure(e);
+            log('warn', 'gemini', 'Usage attempt ' + (attempt + 1) + ': ' + res.reason + ' [' + (e.geminiStage || 'transport') + ', ' + (Date.now() - started) + 'ms]');
+            if (!res.recoverPage || attempt === 1) break;
+            await geminiDelay(750);
+        }
+    }
+    if (completeGeminiUsage(res?.usage)) return res;
+    if (res?.recoverPage) {
+        try {
+            const page = await tryGeminiPageRecovery();
+            if (completeGeminiUsage(page?.usage)) {
+                await clearGeminiFailure();
+                log('info', 'gemini', 'Recovered via Usage page request');
+                return { usage: page.usage, transient: false, source: 'page' };
+            }
+            if (page?.status === 401 || page?.status === 403 || isTransientStatus(page?.status)) return geminiFailure(page.status);
+        } catch { log('warn', 'gemini', 'Usage page recovery failed'); }
+    }
+    return res || { usage: null, transient: true, reason: 'Usage unavailable' };
 }
 
 function buildGeminiResult(planName, usage) {
@@ -1200,14 +1277,14 @@ function buildGeminiResult(planName, usage) {
     return result;
 }
 
-async function fetchGemini() {
+async function fetchGemini(force = true) {
     log('debug', 'gemini', 'Fetch started');
     try {
-        const cookie = await chrome.cookies.get({ url: 'https://gemini.google.com/', name: 'SID' }).catch(() => null);
+        const cookie = await chrome.cookies.get({ url: 'https://gemini.google.com/', name: 'SID' });
         if (!cookie) {
             log('warn', 'gemini', 'Not signed in to Google (no SID cookie)');
             await clearConsumerSnapshot('gemini');
-            await chrome.storage.local.remove(['geminiPlanName', 'geminiPlanDetectedAt', 'geminiPlanDetectedExplicitly']);
+            await chrome.storage.local.remove(['geminiPlanName', 'geminiPlanDetectedAt', 'geminiPlanDetectedExplicitly', 'geminiLastPollFailed']);
             return { Connected: 0, error: 'Not signed in to Google' };
         }
 
@@ -1219,36 +1296,39 @@ async function fetchGemini() {
         const planName = allowedPlans.includes(cached.geminiPlanOverride) ? cached.geminiPlanOverride
             : (allowedPlans.includes(detectedPlan) ? detectedPlan : 'Unknown');
 
-        // Pull live usage (5-hour + weekly) from gemini.google.com/usage
-        let usage = null;
-        let transient = false;
-        try {
-            const res = await fetchGeminiUsage();
-            usage = res.usage;
-            transient = res.transient;
-        } catch (e) {
-            log('warn', 'gemini', 'Usage fetch failed: ' + e.message);
-            transient = true;
+        const state = await chrome.storage.local.get(['geminiLastGood', 'geminiLastPollFailed']);
+        const last = state.geminiLastGood;
+        const age = Date.now() - (last?.cachedAt || 0);
+        const snap = await loadConsumerSnapshot('gemini');
+        if (!force && !state.geminiLastPollFailed && snap && completeGeminiUsage(snap)
+                && age >= 0 && age < GEMINI_HEALTHY_INTERVAL_MS) {
+            return { ...buildGeminiResult(planName, snap), UsageUpdatedEpoch: Math.floor(snap.cachedAt / 1000) };
         }
 
-        if (usage && (usage.session || usage.weekly)) {
-            await saveConsumerSnapshot('gemini', planName, usage);
-            const result = buildGeminiResult(planName, usage);
-            log('info', 'gemini', `Fetch success: plan=${planName} Session=${result.SessionPercent}% Weekly=${result.WeeklyPercent}%`);
+        const res = await fetchGeminiWithRecovery();
+        if (completeGeminiUsage(res.usage)) {
+            await saveConsumerSnapshot('gemini', planName, res.usage);
+            await chrome.storage.local.set({ geminiLastPollFailed: false });
+            const result = { ...buildGeminiResult(planName, res.usage), UsageUpdatedEpoch: Math.floor(Date.now() / 1000) };
+            log('info', 'gemini', 'Fetch success: plan=' + planName + ' Session=' + result.SessionPercent + '% Weekly=' + result.WeeklyPercent + '%' + (res.source ? ' source=' + res.source : ''));
             return result;
         }
 
-        // Network blip, rate limit, outage or empty HTTP 200: keep the last
-        // good bars briefly, without extending their original timestamp.
-        // Authentication errors are not treated as cacheable failures.
-        if (transient) {
-            const snap = await loadConsumerSnapshot('gemini');
-            if (snap) {
-                const result = markStale(buildGeminiResult(planName, snap), snap);
-                log('warn', 'gemini', `Usage unavailable; using last good usage from ${result.AgeSeconds}s ago`);
+        await chrome.storage.local.set({ geminiLastPollFailed: true });
+        if (res.transient) {
+            const valid = await loadConsumerSnapshot('gemini');
+            if (completeGeminiUsage(valid)) {
+                const result = markStale(buildGeminiResult(planName, valid), valid);
+                result.UsageUpdatedEpoch = Math.floor(valid.cachedAt / 1000);
+                result.UsageError = res.reason;
+                log('warn', 'gemini', 'Usage unavailable (' + res.reason + '); using last good usage from ' + result.AgeSeconds + 's ago');
                 return result;
             }
+        } else if (res.reason === 'Session HTTP 401' || res.reason === 'Session HTTP 403') {
+            await clearConsumerSnapshot('gemini');
+            return { Connected: 0, HasUsageData: 0, error: res.reason };
         }
+        log('warn', 'gemini', 'Usage unavailable: ' + res.reason + '; no valid snapshot');
 
         // Fallback: logged in but usage unavailable (RPC changed / token issue)
         if (planName === 'Unknown') {
@@ -1260,7 +1340,9 @@ async function fetchGemini() {
         return {
             Connected: 1,
             HasUsageData: 0,
-            PlanName: planName
+            PlanName: planName,
+            UsageError: res.reason || 'Usage unavailable',
+            UsageUpdatedEpoch: last?.cachedAt && last.cachedAt <= Date.now() ? Math.floor(last.cachedAt / 1000) : 0
         };
     } catch (e) {
         log('error', 'gemini', 'Fetch exception: ' + e.message);
@@ -1362,8 +1444,10 @@ function disabledResult() {
 // publishing its snapshot after a newer one.
 let updateInFlight = null;
 let updateAgain = false;
+let forceGeminiNext = false;
 
-function runUpdate() {
+function runUpdate(forceGemini = false) {
+    if (forceGemini) forceGeminiNext = true;
     if (updateInFlight) {
         updateAgain = true;
         return updateInFlight;
@@ -1374,7 +1458,9 @@ function runUpdate() {
             do {
                 updateAgain = false;
                 try {
-                    await doUpdate();
+                    const force = forceGeminiNext;
+                    forceGeminiNext = false;
+                    await doUpdate(force);
                     lastErr = null;
                 } catch (e) {
                     lastErr = e;
@@ -1392,7 +1478,7 @@ function runUpdate() {
     return run;
 }
 
-async function doUpdate() {
+async function doUpdate(forceGemini = false) {
     log('debug', 'core', 'runUpdate started');
 
     // Unreadable: skip this update (the widgets keep the last one) rather
@@ -1412,7 +1498,7 @@ async function doUpdate() {
     const [claude, chatgpt, gemini, claudeApi, chatgptApi, geminiApi] = await Promise.all([
         read('claude', fetchClaude),
         read('chatgpt', fetchChatGPT),
-        read('gemini', fetchGemini),
+        read('gemini', () => fetchGemini(forceGemini)),
         read('claudeApi', fetchClaudeApi),
         read('chatgptApi', fetchChatGPTApi),
         read('geminiApi', fetchGeminiApi)
@@ -1571,7 +1657,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.action === 'refresh') {
         log('info', 'popup', 'Manual refresh requested');
-        runUpdate().then(() => sendResponse({ ok: true })).catch(e => {
+        runUpdate(true).then(() => sendResponse({ ok: true })).catch(e => {
             log('error', 'core', 'Manual refresh failed: ' + e.message);
             sendResponse({ ok: false, error: e.message });
         });

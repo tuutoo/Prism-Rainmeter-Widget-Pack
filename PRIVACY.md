@@ -55,7 +55,7 @@ the extension:
    only run on those sites, while you have them open, and do nothing for
    a service whose Collect switch is off. (Gemini's usage
    percentages are instead fetched from `gemini.google.com`'s own internal
-   usage endpoint - the same one the site's Usage page uses.)
+   usage endpoint - the same one the site's Usage page uses. On temporary failures Prism may retry that request in a default-account Usage tab, creating a temporary inactive Usage tab if necessary, at most once per 15 minutes. The content script returns only parsed quota numbers and reset times, never page HTML or session tokens. The Collect switch also disables this recovery.)
 5. Sends the extracted values to a small native messaging host bundled
    with the widget pack, which writes them to a local file in the
    Rainmeter `@Resources` folder (see Files on your disk below).

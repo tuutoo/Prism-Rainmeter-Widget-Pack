@@ -318,6 +318,8 @@ If you're working on the extension, the popup's **Logs** tab is your friend - se
 
 The Gemini plan is detected from an explicit subscription badge, not inferred from a missing badge. If automatic detection cannot identify your plan, open the extension **Settings → Gemini plan** and select your subscription manually (or **Auto** to restore detection). The setting is local to the browser profile and does not change your Google subscription.
 
-If Gemini returns an empty usage response, or has a transient network error, Prism retains the last successful quota reading for up to 15 minutes, provided neither quota window has reset. Cached readings are marked in the extension and dimmed with their original update age in the Gemini desktop widget. Without a valid snapshot, quota bars are hidden rather than showing invented values.
+Gemini polls every three minutes while healthy; other services retain their one-minute interval. Network failures get one retry, then at most one Usage-page recovery attempt per 15 minutes. The recovery uses an existing default-account Gemini Usage tab or opens a temporary inactive Usage tab and makes a same-origin quota request; it never reloads or closes existing tabs. Explicit authentication and rate-limit errors do not trigger page recovery. Collection must be enabled.
+
+For transient failures and empty usage responses, the last complete quota reading is retained for up to 60 minutes, but not beyond either quota reset. Cached readings are marked in the extension and dimmed with their original update age in the desktop widget. Once the snapshot expires, the widget shows the error and last successful update instead of fabricated values. Manual refresh bypasses the healthy polling interval.
 
 Run the focused regression tests with node --test tests/gemini.test.js.

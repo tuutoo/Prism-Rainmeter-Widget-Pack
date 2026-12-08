@@ -36,6 +36,7 @@ $includeFiles = @(
     "logger.js"
     "popup.html"
     "popup.js"
+    "gemini-usage.js"
     "gemini-content.js"
     "openai-content.js"
     "aistudio-content.js"

@@ -211,6 +211,23 @@
         }
     }
 
+    // Same-origin recovery is restricted to the default account's Usage page.
+    // Only quota numbers are returned; no raw HTML, tokens or chat content.
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+        if (sender.id !== chrome.runtime.id || msg.type !== 'prism_gemini_usage_recovery'
+                || !PrismGeminiUsage.isDefaultUsageUrl(location.href)) return;
+        (async () => {
+            if (!await collectionEnabled()) return null;
+            const pageFetch = (url, opts) => fetch(url, { ...opts, signal: AbortSignal.timeout(10000) });
+            const page = await pageFetch('https://gemini.google.com/usage', { credentials: 'include' });
+            if (!page.ok) return { status: page.status, usage: null };
+            const tokens = PrismGeminiUsage.extractTokens(await page.text());
+            if (!tokens || !await collectionEnabled()) return { status: 200, usage: null };
+            return await PrismGeminiUsage.request(pageFetch, tokens);
+        })().then(sendResponse, () => sendResponse({ status: 0, usage: null }));
+        return true;
+    });
+
     collectionEnabled().then(on => {
         if (on) start();
         else log('debug', 'content', 'Gemini is turned off in Settings; content script idle');

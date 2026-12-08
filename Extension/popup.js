@@ -355,8 +355,8 @@ function renderUsageBars(prefix, d, payloadMs) {
     if (!show) return false;
     // Stale: reused from the last good read after a transient failure
     const cached = d.Stale === 1
-        ? `<br>Cached ${timeAgo(payloadMs - Number(d.AgeSeconds) * 1000)}`.trimEnd()
-        : '';
+        ? '<br>Cached ' + timeAgo((Number(d.UsageUpdatedEpoch) * 1000) || (payloadMs - Number(d.AgeSeconds) * 1000)) + (d.UsageError ? ' · ' + escapeHtml(d.UsageError) : '')
+        : (d.UsageUpdatedEpoch ? '<br>Quota updated ' + timeAgo(Number(d.UsageUpdatedEpoch) * 1000) : '');
     setDetailHtml(detail, `Session <strong>${d.SessionPercent}%</strong> used · ${d.SessionReset || ''}<br>Weekly <strong>${d.WeeklyPercent}%</strong> used · ${d.WeeklyReset || ''}${cached}`);
     barSession.querySelector('.service-bar-fill').style.width = (d.SessionPercent || 0) + '%';
     barWeekly.querySelector('.service-bar-fill').style.width = (d.WeeklyPercent || 0) + '%';
@@ -434,7 +434,7 @@ async function renderStatus() {
             } else if (m.PlanName === 'Unknown') {
                 setDetailHtml(mDetail, `Visit <a href="https://gemini.google.com/" target="_blank" rel="noopener">gemini.google.com</a> to detect plan`);
             } else {
-                setDetailText(mDetail, 'Active - no usage data available');
+                setDetailText(mDetail, (m.UsageError || 'Usage unavailable') + (m.UsageUpdatedEpoch ? ' · Last success ' + timeAgo(Number(m.UsageUpdatedEpoch) * 1000) : ''));
             }
         }
     }
